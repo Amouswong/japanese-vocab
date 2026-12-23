@@ -6869,11 +6869,30 @@
 
         // ── News & AI Teacher ─────────────────────────
 
+        // Show "🤖 model" next to the question counter in both grammar quizzes.
+        _showModelBadges: function () {
+          const m = this._lastGeminiModel;
+          if (!m) return;
+          ["minna-q-num", "srs-q-num"].forEach((id) => {
+            const anchor = document.getElementById(id);
+            if (!anchor || !anchor.parentNode) return;
+            let b = document.getElementById(id + "-model");
+            if (!b) {
+              b = document.createElement("span");
+              b.id = id + "-model";
+              b.style.cssText = "font-size:0.68rem;color:#A69E90;background:#2A2724;border:1px solid #3A3631;padding:2px 8px;border-radius:20px;white-space:nowrap;";
+              anchor.parentNode.insertBefore(b, anchor.nextSibling);
+            }
+            b.textContent = "🤖 " + m;
+            b.title = "這次出題實際使用的 AI 模型";
+          });
+        },
+
         // Shared Gemini API helper
         _geminiChat: async function(messages, maxTokens) {
           maxTokens = maxTokens || 1024;
           // Smart-first: try the strongest model, fall through on 404/unavailable to safe fallbacks.
-          const models = ["gemini-4-argon", "gemini-3.1-pro", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-preview-05-20"];
+          const models = ["gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro", "gemini-2.5-flash"];
 
           // Convert OpenAI-style messages to Gemini format
           const systemMsg = messages.find(m => m.role === "system");
@@ -6901,16 +6920,18 @@
               );
               clearTimeout(timeoutId);
               if (!res.ok) {
-                const e = await res.json();
+                const e = await res.json().catch(() => ({}));
                 lastError = new Error(e.error?.message || `HTTP ${res.status}`);
-                if (res.status === 503 || res.status === 429 || res.status === 404 ||
-                    (e.error?.message || "").includes("high demand") ||
-                    (e.error?.message || "").includes("no longer available") ||
-                    (e.error?.message || "").includes("is not found") ||
-                    (e.error?.message || "").includes("not supported")) continue;
-                throw lastError;
+                lastError = new Error(model + "：" + (e.error?.message || `HTTP ${res.status}`));
+                // Only a bad/blocked API key should stop immediately; any model-specific
+                // problem (retired, not allowed for this project, quota, overload) → try next model.
+                const msg = (e.error?.message || "");
+                if (res.status === 401 || /API key not valid|API_KEY_INVALID|leaked|expired/i.test(msg)) throw lastError;
+                continue;
               }
               const data = await res.json();
+              this._lastGeminiModel = model;   // remember which model actually answered
+              this._showModelBadges();
               return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
             } catch (e) {
               clearTimeout(timeoutId);
