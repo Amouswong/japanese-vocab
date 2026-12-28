@@ -6930,9 +6930,15 @@
                 continue;
               }
               const data = await res.json();
+              const parts = data.candidates?.[0]?.content?.parts || [];
+              const txt = parts.filter((pt) => !pt.thought && typeof pt.text === "string").map((pt) => pt.text).join("");
+              if (!txt.trim()) {   // empty answer (e.g. all tokens spent on thinking) → try next model
+                lastError = new Error(model + "：回傳空白（" + (data.candidates?.[0]?.finishReason || "no text") + "）");
+                continue;
+              }
               this._lastGeminiModel = model;   // remember which model actually answered
               this._showModelBadges();
-              return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+              return txt;
             } catch (e) {
               clearTimeout(timeoutId);
               if (e.name === "AbortError") {
@@ -9038,11 +9044,13 @@ ITEMS:
           const chunks = [];
           // Small chunks: gemini-2.5-flash spends output tokens on "thinking", and each
           // question carries long furigana JSON — large batches get truncated → parse fail.
-          for (let i = 0; i < cards.length; i += 3) chunks.push(cards.slice(i, i + 3));
+          for (let i = 0; i < cards.length; i += 2) chunks.push(cards.slice(i, i + 2));  // 2 per call, all calls run in parallel
           const byKey = {};
           let done = 0;
           this._lastGrammarGenError = "";
-          for (const chunk of chunks) {
+          const CHUNK_DEADLINE_MS = 150000;   // a stuck chunk gives up after 2.5 min instead of hanging forever
+          const t0 = Date.now();
+          const runChunk = async (chunk) => {
             const spec = chunk.map((c) => {
               const card = (typeof GRAMMAR_CARDS !== "undefined" && GRAMMAR_CARDS[c.point_key]) || {};
               return {
@@ -9074,9 +9082,8 @@ ITEMS:
               + "- Keep <ruby>…<rt>…</rt></ruby> tags exactly (they contain no double quotes).\n"
               + "- Output on as few lines as possible; no raw line breaks inside string values; no trailing comma.\n"
               + "\nFormat: [{\"point_key\":\"gp_01\",\"q\":\"ここで<ruby>写真<rt>しゃしん</rt></ruby>を___ことができます。\",\"choices\":[\"とる\",\"とって\",\"とった\",\"とり\"],\"answer\":0,\"type\":\"文法\",\"hint\":\"提示：辭書形接ことができます\",\"explanation\":\"～ことができます 前接動詞辭書形，故 'とる' 正確。\",\"wrong_reasons\":[\"\",\"'とって' 是て形，ことができます 前不能用て形。\",\"'とった' 是た形（過去），表能力時要用辭書形。\",\"'とり' 是ます形語幹，不能直接接こと。\"]}]";
-            this._setSrsStatus("AI が問題を生成中...（生成題目中 " + done + "/" + cards.length + "）");
             let arr = null;
-            for (let attempt = 0; attempt < 2 && !arr; attempt++) {
+            for (let attempt = 0; attempt < 2 && !arr && Date.now() - t0 < CHUNK_DEADLINE_MS - 30000; attempt++) {
               try {
                 const raw = await this._geminiChat([
                   { role: "system", content: "Return ONLY a valid JSON array. No markdown. No double-quote characters inside any string value — use 「」 or single quotes." },
@@ -9092,7 +9099,18 @@ ITEMS:
               arr.forEach((q) => { if (q && q.point_key && !byKey[q.point_key]) byKey[q.point_key] = q; });
             }
             done += chunk.length;
-          }
+            tick();
+          };
+          const tick = () => this._setSrsStatus("AI が問題を生成中...（生成題目中 " + done + "/" + cards.length + "・" + Math.round((Date.now() - t0) / 1000) + " 秒）");
+          tick();
+          const ticker = setInterval(tick, 1000);
+          const withDeadline = (pr) => Promise.race([pr, new Promise((r) => setTimeout(r, CHUNK_DEADLINE_MS))]);
+          try {
+            await Promise.all(chunks.map((ch) => withDeadline(runChunk(ch).catch((e) => {
+              this._lastGrammarGenError = (e && e.message) || String(e);
+            }))));
+          } finally { clearInterval(ticker); }
+          if (Date.now() - t0 >= CHUNK_DEADLINE_MS && !this._lastGrammarGenError) this._lastGrammarGenError = "部分題目生成逾時";
           // Build an aligned list; keep only cards with a usable question.
           const out = [];
           cards.forEach((c) => {
@@ -9153,7 +9171,7 @@ ITEMS:
               this.startGrammarCardReview(due, "未設定 Gemini API Key");
               return;
             }
-            const questions = await this._grammarGenQuestions(due);
+            let questions = await this._grammarGenQuestions(due);
             if (!questions || questions.length === 0) {
               // Gemini could not produce usable questions → fall back to card-review mode
               // (show the full grammar card with self-rating) so the user can still study.
