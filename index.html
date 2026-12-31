@@ -3302,6 +3302,35 @@
               <button class="ed-start-2" onclick="app.startSession(true)">習得済みから練習 →</button>
             </div>
 
+            <!-- Phase 1: daily vocab cap + batch settings (localStorage only, no DB change) -->
+            <div id="srs-daily-panel" style="margin:0 0 18px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--bg-surface);">
+              <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;">
+                <div>
+                  <div style="font-weight:700;color:var(--text-main);">今日の単語目標</div>
+                  <div id="srs-daily-summary" style="font-size:0.82rem;color:var(--text-sub);margin-top:4px;line-height:1.6;">載入中…</div>
+                </div>
+                <button id="srs-resume-btn" class="btn-sm" style="display:none;" onclick="app.resumeSrsSession()">續做上一批 →</button>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;font-size:0.78rem;color:var(--text-sub);">
+                <label>每日新字
+                  <select id="srs-new-per-day" onchange="app.saveSrsSettingsFromUi()" style="width:auto;padding:5px 7px;margin-left:4px;">
+                    <option value="5">5</option><option value="10">10</option><option value="15">15</option><option value="20">20</option>
+                  </select>
+                </label>
+                <label>每日複習
+                  <select id="srs-review-per-day" onchange="app.saveSrsSettingsFromUi()" style="width:auto;padding:5px 7px;margin-left:4px;">
+                    <option value="20">20</option><option value="30">30</option><option value="50">50</option><option value="80">80</option><option value="999">無上限</option>
+                  </select>
+                </label>
+                <label>每批
+                  <select id="srs-batch-size" onchange="app.saveSrsSettingsFromUi()" style="width:auto;padding:5px 7px;margin-left:4px;">
+                    <option value="10">10 題</option><option value="20">20 題</option><option value="30">30 題</option>
+                  </select>
+                </label>
+              </div>
+              <div style="font-size:0.72rem;color:var(--text-sub);margin-top:8px;">上限只計本機瀏覽器進度；答錯會隔幾題重溫，level 不變。</div>
+            </div>
+
             <!-- Grammar SRS reminder (文法複習提醒) -->
             <div id="grammar-srs-reminder" style="display:none;margin:14px 0;padding:14px 16px;border-radius:12px;background:var(--bg-surface);border:1px solid var(--primary);cursor:pointer;" onclick="app.openGrammarSrsFromHome()" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();app.openGrammarSrsFromHome();}">
               <div style="display:flex;align-items:center;gap:10px;">
@@ -3950,8 +3979,15 @@
         quizTimerInterval: null,
         isRandomQuizMode: false,
 
-        // Ghost tracker — in-memory only, no SRS logic change
+        // Phase 1 SRS session state: wrong words retry in-session, level is kept.
         wrongInSession: new Set(),
+        quizWrongCounts: {},
+        quizFirstAttemptDone: new Set(),
+        quizCompletedIds: new Set(),
+        quizInitialStages: {},
+        quizLastQuestionTypes: {},
+        quizTotalUnique: 0,
+        _quizAnswerLocked: false,
 
         // Command palette state
         cmdSelectedIndex: -1,
@@ -4467,6 +4503,7 @@
 
           // Scan for duplicate vocab (same kanji AND same kana) and refresh the alert.
           this.detectDuplicateVocab();
+          this.renderSrsDailyPanel();
         },
 
         // Find vocab entries that share BOTH the same kanji AND the same kana
@@ -5687,9 +5724,237 @@
           }
         },
 
+
+        // ── Phase 1: daily caps, batches, retry-keep-level (no DB schema change) ──
+        _srsSettings: function () {
+          const defaults = { newPerDay: 10, reviewPerDay: 50, batchSize: 20 };
+          try {
+            const raw = JSON.parse(localStorage.getItem("kotoba_srs_settings") || "{}");
+            const pick = (v, allowed, fallback) => allowed.includes(Number(v)) ? Number(v) : fallback;
+            return {
+              newPerDay: pick(raw.newPerDay, [5, 10, 15, 20], defaults.newPerDay),
+              reviewPerDay: pick(raw.reviewPerDay, [20, 30, 50, 80, 999], defaults.reviewPerDay),
+              batchSize: pick(raw.batchSize, [10, 20, 30], defaults.batchSize),
+            };
+          } catch (e) { return defaults; }
+        },
+
+        saveSrsSettingsFromUi: function () {
+          const settings = {
+            newPerDay: Number(document.getElementById("srs-new-per-day")?.value || 10),
+            reviewPerDay: Number(document.getElementById("srs-review-per-day")?.value || 50),
+            batchSize: Number(document.getElementById("srs-batch-size")?.value || 20),
+          };
+          try { localStorage.setItem("kotoba_srs_settings", JSON.stringify(settings)); } catch (e) {}
+          this.renderSrsDailyPanel();
+          if (typeof this.toast === "function") this.toast("単語目標を保存しました (已儲存每日目標)", "success", { duration: 2200 });
+        },
+
+        _dailySrsProgress: function () {
+          const key = "kotoba_srs_daily_" + this.getTodayLocalDate();
+          try {
+            const raw = JSON.parse(localStorage.getItem(key) || "{}");
+            return {
+              key,
+              newIds: Array.isArray(raw.newIds) ? raw.newIds : [],
+              reviewIds: Array.isArray(raw.reviewIds) ? raw.reviewIds : [],
+            };
+          } catch (e) { return { key, newIds: [], reviewIds: [] }; }
+        },
+
+        _markDailySrs: function (word) {
+          if (!word || this.isRandomQuizMode) return;
+          const progress = this._dailySrsProgress();
+          const initialStage = this.quizInitialStages[word.id] ?? (word.stage ?? 0);
+          const bucket = initialStage <= 0 ? progress.newIds : progress.reviewIds;
+          if (!bucket.includes(word.id)) bucket.push(word.id);
+          try {
+            localStorage.setItem(progress.key, JSON.stringify({ newIds: progress.newIds, reviewIds: progress.reviewIds }));
+          } catch (e) {}
+        },
+
+        _dueVocabPools: function () {
+          const now = new Date();
+          const due = (this.vocabData || []).filter((item) =>
+            item.nextReview && new Date(item.nextReview) <= now && !item.mastered && (item.stage ?? 0) < 5);
+          const byReviewThenStage = (a, b) =>
+            (new Date(a.nextReview) - new Date(b.nextReview)) ||
+            ((a.stage ?? 0) - (b.stage ?? 0)) ||
+            (new Date(a.created_at || 0) - new Date(b.created_at || 0));
+          const newWords = due.filter((item) => (item.stage ?? 0) <= 0)
+            .sort((a, b) => ((b.JLPT || 0) - (a.JLPT || 0)) || (new Date(a.created_at || 0) - new Date(b.created_at || 0)));
+          const reviewWords = due.filter((item) => (item.stage ?? 0) > 0).sort(byReviewThenStage);
+          return { due, newWords, reviewWords };
+        },
+
+        _srsBatchPlan: function (newAvailable, reviewAvailable, newAllowance, reviewAllowance, settings) {
+          const batchSize = settings.batchSize;
+          let desiredNew = 0;
+          if (newAvailable > 0 && newAllowance > 0) {
+            const share = settings.reviewPerDay >= 999 ? 0.2 : settings.newPerDay / (settings.newPerDay + settings.reviewPerDay);
+            desiredNew = Math.min(newAvailable, newAllowance, Math.max(1, Math.round(batchSize * share)));
+          }
+          let reviewTake = Math.min(reviewAvailable, reviewAllowance, Math.max(0, batchSize - desiredNew));
+          let newTake = Math.min(newAvailable, newAllowance, Math.max(0, batchSize - reviewTake));
+          if (reviewTake + newTake < batchSize) {
+            reviewTake = Math.min(reviewAvailable, reviewAllowance, batchSize - newTake);
+          }
+          return { newTake, reviewTake, total: newTake + reviewTake };
+        },
+
+        _srsDailySummary: function () {
+          const settings = this._srsSettings();
+          const progress = this._dailySrsProgress();
+          const pools = this._dueVocabPools();
+          const newAllowance = Math.max(0, settings.newPerDay - progress.newIds.length);
+          const reviewAllowance = settings.reviewPerDay >= 999 ? 999 : Math.max(0, settings.reviewPerDay - progress.reviewIds.length);
+          const plan = this._srsBatchPlan(pools.newWords.length, pools.reviewWords.length, newAllowance, reviewAllowance, settings);
+          return { settings, progress, pools, newAllowance, reviewAllowance, plan };
+        },
+
+        renderSrsDailyPanel: function () {
+          const summaryEl = document.getElementById("srs-daily-summary");
+          if (!summaryEl) return;
+          const { settings, progress, pools, plan } = this._srsDailySummary();
+          const reviewCapLabel = settings.reviewPerDay >= 999 ? "無上限" : settings.reviewPerDay;
+          summaryEl.innerHTML =
+            `今日新字 <b>${progress.newIds.length}/${settings.newPerDay}</b> · 複習 <b>${progress.reviewIds.length}/${reviewCapLabel}</b>` +
+            `<br>下一批 <b>${plan.total}</b> 題（新字 ${plan.newTake} · 複習 ${plan.reviewTake}）· 到期積壓 ${pools.due.length} 個`;
+          const setVal = (id, value) => { const el = document.getElementById(id); if (el) el.value = String(value); };
+          setVal("srs-new-per-day", settings.newPerDay);
+          setVal("srs-review-per-day", settings.reviewPerDay);
+          setVal("srs-batch-size", settings.batchSize);
+          const resumeBtn = document.getElementById("srs-resume-btn");
+          if (resumeBtn) resumeBtn.style.display = this._loadQuizSessionSnapshot() ? "" : "none";
+        },
+
+        _saveQuizSessionSnapshot: function () {
+          if (this.isRandomQuizMode || !this.quizQueue.length) return;
+          try {
+            localStorage.setItem("kotoba_srs_session", JSON.stringify({
+              date: this.getTodayLocalDate(),
+              queueIds: this.quizQueue.map((w) => w.id),
+              index: this.currentQuizIndex,
+              wrongCounts: this.quizWrongCounts,
+              firstAttemptIds: [...this.quizFirstAttemptDone],
+              completedIds: [...this.quizCompletedIds],
+              initialStages: this.quizInitialStages,
+              lastQuestionTypes: this.quizLastQuestionTypes,
+              totalUnique: this.quizTotalUnique,
+            }));
+          } catch (e) {}
+        },
+
+        _loadQuizSessionSnapshot: function () {
+          try {
+            const raw = JSON.parse(localStorage.getItem("kotoba_srs_session") || "null");
+            if (!raw || raw.date !== this.getTodayLocalDate() || !Array.isArray(raw.queueIds)) return null;
+            if (!Number.isInteger(raw.index) || raw.index < 0 || raw.index >= raw.queueIds.length) return null;
+            return raw;
+          } catch (e) { return null; }
+        },
+
+        _clearQuizSessionSnapshot: function () {
+          try { localStorage.removeItem("kotoba_srs_session"); } catch (e) {}
+        },
+
+        _ensureFullVocab: async function () {
+          if (this.vocabFullyLoaded) return true;
+          const loadingAlert = document.getElementById("next-quiz-count");
+          if (loadingAlert) loadingAlert.innerText = "...";
+          const { data, error } = await this._fetchAllVocab("*");
+          if (error || !data) { alert("單字載入失敗，請檢查網路連線。"); return false; }
+          this.vocabData = data;
+          this.vocabFullyLoaded = true;
+          this.updateDashboardStats();
+          this.renderCharts();
+          return true;
+        },
+
+        resumeSrsSession: async function () {
+          const snapshot = this._loadQuizSessionSnapshot();
+          if (!snapshot) { this.renderSrsDailyPanel(); return; }
+          if (!(await this._ensureFullVocab())) return;
+          const byId = new Map((this.vocabData || []).map((w) => [w.id, w]));
+          const queue = snapshot.queueIds.map((id) => byId.get(id)).filter(Boolean);
+          if (!queue.length || snapshot.index >= queue.length) {
+            this._clearQuizSessionSnapshot();
+            this.renderSrsDailyPanel();
+            return;
+          }
+          this.isRandomQuizMode = false;
+          this.quizQueue = queue;
+          this.currentQuizIndex = snapshot.index;
+          this.quizWrongCounts = snapshot.wrongCounts || {};
+          this.wrongInSession = new Set(Object.keys(this.quizWrongCounts).map(Number));
+          this.quizFirstAttemptDone = new Set(snapshot.firstAttemptIds || []);
+          this.quizCompletedIds = new Set(snapshot.completedIds || []);
+          this.quizInitialStages = snapshot.initialStages || {};
+          this.quizLastQuestionTypes = snapshot.lastQuestionTypes || {};
+          this.quizTotalUnique = snapshot.totalUnique || new Set(snapshot.queueIds).size;
+          this.showPage("quiz");
+          this.renderQuizQuestion();
+        },
+
+        _escapeHtml: function (text) {
+          return String(text ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+        },
+
+        _parseExamples: function (word) {
+          let examples = word?.examples;
+          if (typeof examples === "string") { try { examples = JSON.parse(examples); } catch (e) { examples = [examples]; } }
+          return Array.isArray(examples) ? examples.filter((x) => x && String(x).trim() && String(x).trim() !== "null") : [];
+        },
+
+        _clozeExample: function (word) {
+          const surfaces = [word?.kanji, word?.["Hiragana/Katakana"]]
+            .map((x) => String(x || "").trim()).filter((x) => x.length >= 2)
+            .sort((a, b) => b.length - a.length);
+          if (!surfaces.length) return "";
+          for (const raw of this._parseExamples(word)) {
+            const plain = String(raw)
+              .replace(/<rt[\s\S]*?<\/rt>/gi, "")
+              .replace(/<[^>]+>/g, "")
+              .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").trim();
+            const surface = surfaces.find((x) => plain.includes(x));
+            if (surface) return plain.replace(surface, "＿＿＿＿");
+          }
+          return "";
+        },
+
+        _pickQuestionType: function (word) {
+          const stage = Math.min(word.stage ?? 0, 5);
+          const kana = String(word["Hiragana/Katakana"] || "").trim();
+          const kanji = String(word.kanji || "").trim();
+          const isRetry = (this.quizWrongCounts[word.id] || 0) > 0;
+          let candidates;
+          if (isRetry) candidates = [0, 1, 2];
+          else if (this.isRandomQuizMode || stage >= 5) candidates = [0, 1, 2, 3, 4, 5, 6];
+          else if (stage <= 0) candidates = [0];
+          else if (stage === 1) candidates = [1, 2];
+          else if (stage === 2) candidates = [3, 2, 1];
+          else if (stage === 3) candidates = [4, 1, 2];
+          else candidates = [5, 4, 6, 3];
+          candidates = candidates.filter((type) => {
+            if (type === 3) return /[一-龯]/.test(kanji);
+            if (type === 4 || type === 5) return !!kana;
+            if (type === 6) return !!kana && !!this._clozeExample(word);
+            if (type === 2) return !!(kana || kanji);
+            return true;
+          });
+          if (!candidates.length) candidates = [0];
+          const lastType = this.quizLastQuestionTypes[word.id];
+          const fresh = candidates.filter((type) => type !== lastType);
+          const pool = fresh.length ? fresh : candidates;
+          const picked = pool[Math.floor(Math.random() * pool.length)];
+          this.quizLastQuestionTypes[word.id] = picked;
+          return picked;
+        },
+
         quitQuiz: function () {
           this.clearQuizTimer();
           window.speechSynthesis.cancel();
+          this._saveQuizSessionSnapshot();
           this.updateDashboardStats();
           this.showPage("home");
         },
@@ -5703,7 +5968,8 @@
 
         startQuizTimer: function () {
           this.clearQuizTimer();
-          let timeLeft = 20;
+          const totalSeconds = [4, 5, 6].includes(this._currentQuestionType) ? 35 : 20;
+          let timeLeft = totalSeconds;
           const timerBar = document.getElementById("quiz-timer-bar");
 
           timerBar.style.transition = "none";
@@ -5713,7 +5979,7 @@
 
           this.quizTimerInterval = setInterval(() => {
             timeLeft--;
-            const percentage = (timeLeft / 20) * 100;
+            const percentage = (timeLeft / totalSeconds) * 100;
             timerBar.style.width = `${percentage}%`;
 
             if (timeLeft <= 0) {
@@ -5723,65 +5989,66 @@
           }, 1000);
         },
 
-        startSession: async function (isRandom) {
+        startSession: async function (isRandom, allowExtraBatch = false) {
           this.isRandomQuizMode = isRandom;
-          this.wrongInSession = new Set(); // reset ghost tracker
+          this.wrongInSession = new Set();
+          this.quizWrongCounts = {};
+          this.quizFirstAttemptDone = new Set();
+          this.quizCompletedIds = new Set();
+          this.quizInitialStages = {};
+          this.quizLastQuestionTypes = {};
+          this.quizTotalUnique = 0;
 
-          // lazy-load full vocab if we only have lightweight data
-          if (!this.vocabFullyLoaded) {
-            const loadingAlert = document.getElementById("next-quiz-count");
-            if (loadingAlert) loadingAlert.innerText = "...";
-            const { data, error } = await this._fetchAllVocab("*");
-            if (error || !data) {
-              alert("單字載入失敗，請檢查網路連線。");
-              return;
-            }
-            this.vocabData = data;
-            this.vocabFullyLoaded = true;
-            this.updateDashboardStats();
-            this.renderCharts();
-          }
+          if (!(await this._ensureFullVocab())) return;
 
           if (this.vocabData.length < 4) {
             alert("資料庫中的單字太少，至少需要 4 個單字才能產生選項喔！");
             return;
           }
 
-          let pool = [];
-          const now = new Date();
-
           if (this.isRandomQuizMode) {
-            pool = this.vocabData.filter(
+            const pool = this.vocabData.filter(
               (item) => item.mastered === true || (item.stage ?? 0) >= 5,
             );
             if (pool.length === 0) {
-              alert(
-                "習得済みの単語がありません。\n(還沒有精通的單字！請先學習更多單字)",
-              );
+              alert("習得済みの単語がありません。\n(還沒有精通的單字！請先學習更多單字)");
               return;
             }
-            pool = pool.sort(() => 0.5 - Math.random());
-            this.quizQueue = pool.slice(0, 10);
+            this.quizQueue = [...pool].sort(() => 0.5 - Math.random()).slice(0, 10);
           } else {
-            pool = this.vocabData.filter(
-              (item) =>
-                item.nextReview &&
-                new Date(item.nextReview) <= now &&
-                !item.mastered &&
-                (item.stage ?? 0) < 5,
-            );
-
-            if (pool.length === 0) {
-              alert(
-                "現在復習が必要な単語はありません！\n(目前沒有需要復習的單字！)",
-              );
+            const summary = this._srsDailySummary();
+            const { settings, pools } = summary;
+            if (pools.due.length === 0) {
+              alert("現在復習が必要な単語はありません！\n(目前沒有需要復習的單字！)");
+              this.renderSrsDailyPanel();
               return;
             }
-            pool = pool.sort(() => 0.5 - Math.random());
-            this.quizQueue = pool;
+            let plan = summary.plan;
+            if (plan.total === 0 && !allowExtraBatch) {
+              const extra = confirm("今日の目標は完了しました。もう一批やりますか？\n(今日目標已完成，仲要再做一批嗎？)");
+              if (!extra) { this.renderSrsDailyPanel(); return; }
+              return this.startSession(false, true);
+            }
+            if (allowExtraBatch) {
+              plan = this._srsBatchPlan(
+                pools.newWords.length, pools.reviewWords.length,
+                settings.batchSize, settings.batchSize, settings);
+            }
+            const selectedReview = pools.reviewWords.slice(0, plan.reviewTake);
+            const selectedNew = pools.newWords.slice(0, plan.newTake);
+            // Disperse new words through the batch instead of dumping them at the end.
+            const queue = [...selectedReview];
+            selectedNew.forEach((word, i) => {
+              const pos = Math.min(queue.length, Math.floor(((i + 1) * (selectedReview.length + 1)) / (selectedNew.length + 1)) + i);
+              queue.splice(pos, 0, word);
+            });
+            this.quizQueue = queue;
           }
 
+          this.quizQueue.forEach((word) => { this.quizInitialStages[word.id] = word.stage ?? 0; });
+          this.quizTotalUnique = new Set(this.quizQueue.map((w) => w.id)).size;
           this.currentQuizIndex = 0;
+          this._saveQuizSessionSnapshot();
           this.showPage("quiz");
           this.renderQuizQuestion();
         },
@@ -5796,14 +6063,21 @@
           if (this.currentQuizIndex >= this.quizQueue.length) {
             this.clearQuizTimer();
             document.getElementById("quiz-progress-bar").style.width = `100%`;
+            this._clearQuizSessionSnapshot();
             this.updateStudyStatsOnQuizComplete();
+            const remainingDue = this.isRandomQuizMode ? 0 : this._dueVocabPools().due.length;
             setTimeout(() => {
-              this.toast("🎉 クイズ終了！お疲れ様でした！ (測驗結束！辛苦了！)", "success", { duration: 4000 });
+              this.toast(
+                remainingDue > 0
+                  ? `🎉 この一批は終了！あと ${remainingDue} 個到期 (呢批完成，仲有 ${remainingDue} 個到期)`
+                  : "🎉 クイズ終了！お疲れ様でした！ (測驗結束！辛苦了！)",
+                "success", { duration: 4000 });
               this.updateDashboardStats();
               this.showPage("home");
             }, 100);
             return;
           }
+          this._quizAnswerLocked = false;
 
           const currentWord = this.quizQueue[this.currentQuizIndex];
           const currentStage = currentWord.stage ?? 0;
@@ -5831,30 +6105,7 @@
             else quizContainer.insertAdjacentHTML("afterbegin", trackerHtml);
           }
 
-          let questionType = 0;
-
-          if (this.isRandomQuizMode) {
-            questionType = Math.floor(Math.random() * 6);
-          } else {
-            // Normal review keeps ONLY the two original choice types (0 and 1);
-            // the newer types (3 kana→kanji, 4 typing, 5 dictation) appear only in
-            // random practice mode (習得済みから練習).
-            if (
-              currentStage === 0 ||
-              currentStage === 2 ||
-              currentStage === 4
-            ) {
-              questionType = 0;
-            } else {
-              questionType = 1;
-            }
-          }
-          // Typing types (4,5) need a kana answer to check against; if this word has no
-          // kana, fall back to a safe choice type so the question is still answerable.
-          const kanaAns = (currentWord["Hiragana/Katakana"] || "").trim();
-          if ((questionType === 4 || questionType === 5) && !kanaAns) questionType = 0;
-          // Type 3 (kana→kanji) only makes sense when the word actually has kanji.
-          if (questionType === 3 && !(currentWord.kanji || "").trim()) questionType = 0;
+          const questionType = this._pickQuestionType(currentWord);
           this._currentQuestionType = questionType;
 
           let questionHtml = "";
@@ -5892,12 +6143,18 @@
             // audio played, type the kana (dictation)
             questionHtml = "🎧 聞き取り";
             questionSub = "音声を聞いて、ひらがなで入力してください (聽寫：輸入假名)";
+          } else if (questionType === 6) {
+            // Example-sentence cloze: type the missing word's kana reading.
+            questionHtml = `<span style="font-size:1.35rem;line-height:1.8;font-family:'Noto Sans JP',sans-serif;">${this._escapeHtml(this._clozeExample(currentWord))}</span>`;
+            questionSub = "空欄の言葉をひらがなで入力してください (例句填空：輸入缺少單字嘅假名)";
           }
 
+          const totalUnique = this.quizTotalUnique || new Set(this.quizQueue.map((w) => w.id)).size;
+          const completedUnique = this.quizCompletedIds.size;
+          const isRetryQuestion = (this.quizWrongCounts[currentWord.id] || 0) > 0;
           document.getElementById("quiz-progress").innerText =
-            `${this.currentQuizIndex + 1} / ${this.quizQueue.length}`;
-          const progressPercent =
-            (this.currentQuizIndex / this.quizQueue.length) * 100;
+            `${Math.min(completedUnique + 1, totalUnique)} / ${totalUnique}${isRetryQuestion ? " · 重溫" : ""}`;
+          const progressPercent = totalUnique ? (completedUnique / totalUnique) * 100 : 0;
           document.getElementById("quiz-progress-bar").style.width =
             `${progressPercent}%`;
 
@@ -5908,7 +6165,7 @@
           // Display context hint if available
           const contextEl = document.getElementById("q-context");
           const contextTextEl = document.getElementById("q-context-text");
-          if (currentWord.context) {
+          if (currentWord.context && questionType !== 6) {
             contextTextEl.textContent = currentWord.context;
             contextEl.style.display = "block";
           } else {
@@ -5928,10 +6185,10 @@
             this.playAudio(kanaForAudio);
           }
 
-          // Typing types (4,5): show the text input, hide the choice area, then stop here.
+          // Typing types (4,5,6): show the text input, hide the choice area, then stop here.
           const mcAreaEl = document.getElementById("ans-mc-area");
           const typeAreaEl = document.getElementById("ans-type-area");
-          if (questionType === 4 || questionType === 5) {
+          if (questionType === 4 || questionType === 5 || questionType === 6) {
             if (mcAreaEl) { mcAreaEl.style.display = "none"; mcAreaEl.innerHTML = ""; }
             if (typeAreaEl) typeAreaEl.style.display = "flex";
             const inp = document.getElementById("type-answer-input");
@@ -6238,42 +6495,74 @@
             if (inp) inp.disabled = true;
             if (sub) sub.disabled = true;
           }
+          if (this._quizAnswerLocked) return;
+          this._quizAnswerLocked = true;
           this.clearQuizTimer();
           const currentWord = this.quizQueue[this.currentQuizIndex];
+          if (!currentWord) return;
 
-          // Track wrong answers for ghost system (UI only, no SRS change)
-          if (!isCorrect) this.wrongInSession.add(currentWord.id);
+          const isFirstAttempt = !this.quizFirstAttemptDone.has(currentWord.id);
+          if (isFirstAttempt) {
+            this.quizFirstAttemptDone.add(currentWord.id);
+            this._markDailySrs(currentWord);
+          }
+          const stageBefore = currentWord.stage ?? 0;
+          let retryScheduled = false;
+          let gaveUpForToday = false;
 
           if (isCorrect && !isTimeout) {
-            const currentStage = currentWord.stage ?? 0;
-            // A word already marked mastered must never lose that status on a CORRECT answer
-            // (some mastered words have stage < 5, which used to flip mastered back to false).
-            const wasMastered = currentWord.mastered === true || currentStage >= 5;
-            const newStage = wasMastered ? 5 : Math.min(currentStage + 1, 5);
-            const isMastered = wasMastered || newStage >= 5;
+            this.quizCompletedIds.add(currentWord.id);
+            // Only the first attempt can promote. A correct retry after seeing the
+            // answer clears this batch but neither promotes nor demotes the word.
+            if (isFirstAttempt && !this.isRandomQuizMode) {
+              const wasMastered = currentWord.mastered === true || stageBefore >= 5;
+              const newStage = wasMastered ? 5 : Math.min(stageBefore + 1, 5);
+              const isMastered = wasMastered || newStage >= 5;
+              const intervalDays = [1, 1, 3, 7, 15, 0][newStage] || 1;
+              const nextTime = new Date();
+              nextTime.setDate(nextTime.getDate() + intervalDays);
+              const newNextReview = nextTime.toISOString();
+              currentWord.stage = newStage;
+              currentWord.nextReview = newNextReview;
+              if (isMastered) currentWord.mastered = true;
+              this.dbClient.from("vocab")
+                .update({ stage: newStage, nextReview: newNextReview, mastered: isMastered })
+                .eq("id", currentWord.id)
+                .then(({ error }) => { if (error) console.error("更新單字狀態失敗:", error); });
+            }
+          } else {
+            this.wrongInSession.add(currentWord.id);
+            this.quizWrongCounts[currentWord.id] = (this.quizWrongCounts[currentWord.id] || 0) + 1;
+            const wrongCount = this.quizWrongCounts[currentWord.id];
 
-            // SRS intervals: stage 1→1d, 2→2d, 3→4d, 4→7d, 5→mastered
-            const intervalDays = [1, 1, 3, 7, 15, 0][newStage] || 1;
-            const nextTime = new Date();
-            nextTime.setDate(nextTime.getDate() + intervalDays);
-            const newNextReview = nextTime.toISOString();
+            if (!this.isRandomQuizMode && isFirstAttempt) {
+              // Keep the level exactly as-is; formal re-test is tomorrow.
+              const nextTime = new Date();
+              nextTime.setDate(nextTime.getDate() + 1);
+              const newNextReview = nextTime.toISOString();
+              currentWord.stage = stageBefore;
+              currentWord.mastered = false;
+              currentWord.nextReview = newNextReview;
+              this.dbClient.from("vocab")
+                .update({ stage: stageBefore, mastered: false, nextReview: newNextReview })
+                .eq("id", currentWord.id)
+                .then(({ error }) => { if (error) console.error("更新單字複習日期失敗:", error); });
+            }
 
-            currentWord.stage = newStage;
-            currentWord.nextReview = newNextReview;
-            if (isMastered) currentWord.mastered = true;
-
-            this.dbClient
-              .from("vocab")
-              .update({
-                stage: newStage,
-                nextReview: newNextReview,
-                mastered: isMastered,
-              })
-              .eq("id", currentWord.id)
-              .then(({ error }) => {
-                if (error) console.error("更新單字狀態失敗:", error);
-              });
+            if (wrongCount < 3) {
+              // Reappear after three intervening questions, or at the end of the batch.
+              const insertAt = Math.min(this.quizQueue.length, this.currentQuizIndex + 4);
+              this.quizQueue.splice(insertAt, 0, currentWord);
+              retryScheduled = true;
+            } else {
+              gaveUpForToday = true;
+              this.quizCompletedIds.add(currentWord.id);
+            }
           }
+          this._srsRetryScheduled = retryScheduled;
+          this._srsGaveUpForToday = gaveUpForToday;
+          this._srsWasFirstAttempt = isFirstAttempt;
+          this._saveQuizSessionSnapshot();
 
           const buttons = document.querySelectorAll("#ans-mc-area .btn-random");
           buttons.forEach((btn) => {
@@ -6307,6 +6596,14 @@
             <div style="font-size:1rem;color:var(--text-sub);">${meaning}</div>
           `;
 
+          if (!isCorrect && this._srsRetryScheduled) {
+            feedbackHtml += `<div style="margin-top:10px;color:var(--primary-text);font-size:0.85rem;font-weight:600;">隔幾題再出現一次 · Lv.${Math.min(currentWord.stage ?? 0, 5)} keep (level 不變)</div>`;
+          } else if (!isCorrect && this._srsGaveUpForToday) {
+            feedbackHtml += `<div style="margin-top:10px;color:var(--warning);font-size:0.85rem;font-weight:600;">今日先放低，明日同 Lv.${Math.min(currentWord.stage ?? 0, 5)} 再複習</div>`;
+          } else if (isCorrect && !this._srsWasFirstAttempt && !this.isRandomQuizMode) {
+            feedbackHtml += `<div style="margin-top:10px;color:var(--success-text);font-size:0.85rem;font-weight:600;">重溫成功 · Lv.${Math.min(currentWord.stage ?? 0, 5)} keep，明日正式複習</div>`;
+          }
+
           // Other meanings of the same word (stored as separate vocab entries).
           const _others = this._findSiblingMeanings(currentWord);
           if (_others.length) {
@@ -6320,7 +6617,7 @@
 
           // Typing questions (4,5): when wrong or timed out, show the correct reading
           // spelled out in kana AND standard romaji so the learner sees the right spelling.
-          if ((this._currentQuestionType === 4 || this._currentQuestionType === 5) && (!isCorrect || isTimeout)) {
+          if ([4, 5, 6].includes(this._currentQuestionType) && (!isCorrect || isTimeout)) {
             const correctKana = currentWord["Hiragana/Katakana"] || "";
             if (correctKana) {
               const romaji = this._kanaToRomaji(correctKana);
@@ -6343,7 +6640,7 @@
             </div>`;
           }
 
-          if (!isCorrect && this.isRandomQuizMode) {
+          if (!isCorrect && this.isRandomQuizMode && this._srsWasFirstAttempt) {
             feedbackHtml += `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line);">
               <div style="font-size:0.82rem;color:var(--text-sub);margin-bottom:8px;">這個單字要降一級嗎？ (Demote this word?)</div>
               <button id="demote-btn" onclick="app.demoteWord()" style="background:rgba(239,68,68,0.15);color:var(--danger-text);border:1px solid rgba(239,68,68,0.4);padding:8px 18px;border-radius:8px;cursor:pointer;font-size:0.88rem;font-weight:600;font-family:inherit;display:inline-flex;align-items:center;gap:6px;"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>降一級 (Lv.${currentWord.stage} → Lv.${Math.max((currentWord.stage ?? 5) - 1, 0)})</button>
@@ -6365,6 +6662,7 @@
         nextQuizQuestion: function () {
           window.speechSynthesis.cancel();
           this.currentQuizIndex++;
+          this._saveQuizSessionSnapshot();
           this.renderQuizQuestion();
         },
 
